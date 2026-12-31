@@ -6,6 +6,7 @@ mode can answer the windows one by one. With --brain none, or when the AI finds 
 moments are picked from the signals alone: a stream never ends with zero clips."""
 
 import json
+import math
 import re
 from concurrent.futures import ThreadPoolExecutor
 
@@ -202,10 +203,15 @@ def parse_reply(raw):
 
 
 def _num(value):
+    """A finite float, or None. NaN/inf (which JSON parsers happily produce from
+    a brain's reply) must never reach a timestamp or a score."""
+    if isinstance(value, bool):
+        return None
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def _text(value, limit):
@@ -238,26 +244,31 @@ def creator_tag(name):
 
 
 def _tags(tags, creator):
-    """Clean tags, drop misspelt copies of the creator tag, then add the correct one."""
+    """Clean tags, drop misspelt copies of the creator tag, then add the correct one.
+    At most 6 tags in total (the prompt's 4-6), creator tag included; a bare '#'
+    or '##' is not a tag."""
     import difflib
-    tags = [t if str(t).startswith("#") else f"#{t}" for t in
-            (re.sub(r"[^\w#]", "", str(t)).lower() for t in tags) if t.strip("#")]
+    if isinstance(tags, str):
+        tags = tags.split()
+    if not isinstance(tags, (list, tuple)):
+        tags = []
+    tags = [t if t.startswith("#") else f"#{t}" for t in
+            (re.sub(r"[^\w#]", "", str(t)).lower().replace("#", "") for t in tags) if t]
     out = []
     for t in tags:
         near = creator and t != creator and difflib.SequenceMatcher(None, t, creator).ratio() >= 0.75
         if not near and t != creator and t not in out:
             out.append(t)
-    out = out[:6]
+    out = out[:5] if creator else out[:6]
     return out + [creator] if creator else out
 
 
 def tidy(pick, words, cfg, creator=None):
     """Move the AI's times onto clean word boundaries, keep the length in range, clean fields."""
-    try:
-        s, e = float(pick["start"]), float(pick["end"])
-    except (KeyError, TypeError, ValueError):
+    if not isinstance(pick, dict):
         return None
-    if e <= s:
+    s, e = _num(pick.get("start")), _num(pick.get("end"))
+    if s is None or e is None or s < 0 or e <= s:
         return None
     lo_len, hi_len = cfg["min_len"], cfg["max_len"]
     pool = [w for w in words if s - 4 <= w["s"] <= e + 4]
@@ -292,6 +303,8 @@ def tidy(pick, words, cfg, creator=None):
     else:
         start, end = s, e
     trig, pay = _num(pick.get("trigger")), _num(pick.get("payoff"))
+    trig = trig if trig is not None and trig >= 0 else None
+    pay = pay if pay is not None and pay >= 0 else None
     if trig is not None and s - 15 <= trig <= e:
         start = min(start, max(0.0, trig - 4.0))          # show what they react to
     if pay is not None and s <= pay <= e + 15:
@@ -308,15 +321,18 @@ def tidy(pick, words, cfg, creator=None):
         out["trigger"] = round(trig, 2)
     if pay is not None:
         out["payoff"] = round(pay, 2)
-    try:
-        out["score"] = max(1, min(100, int(float(pick.get("score", 50)))))
-    except (TypeError, ValueError):
-        out["score"] = 50
+    score = _num(pick.get("score", 50))
+    out["score"] = max(1, min(100, int(score))) if score is not None else 50
     out["type"] = _text(pick.get("type") or "moment", 20)
     style = str(pick.get("style") or "").lower().strip()
     out["style"] = style if style in STYLES else "hookcard"
     out["hook"] = _plain(_text(pick.get("hook") or pick.get("title"), 220))
-    out["alt_hooks"] = [_plain(_text(h, 220)) for h in (pick.get("alt_hooks") or []) if _text(h, 220)][:2]
+    alts = pick.get("alt_hooks") or []
+    if isinstance(alts, str):            # one hook as text, not a list of characters
+        alts = [alts]
+    elif not isinstance(alts, (list, tuple)):
+        alts = []
+    out["alt_hooks"] = [_plain(_text(h, 220)) for h in alts if _text(h, 220)][:2]
     out["title"] = _plain(_text(pick.get("title"), 60))
     out["headline"] = _plain(_text(pick.get("headline") or pick.get("title"), 90))
     out["caption"] = _plain(_text(pick.get("caption"), 220))
@@ -331,6 +347,8 @@ def tidy(pick, words, cfg, creator=None):
 
 def best(cands, n, min_score):
     """Highest scores first; no two picks share more than a sliver of time."""
+    if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+        return []
     chosen = []
     for c in sorted(cands, key=lambda c: -c["score"]):
         if c["score"] < min_score:
@@ -358,11 +376,19 @@ STICKERS = ["WAIT FOR IT", "HE LOST IT", "CHAT WENT CRAZY", "NO WAY", "NOT READY
 
 def signal_picks(heard, spike_db, chat, lo, hi, cfg, video, n, screen=None):
     """Moments from the signals alone: the loudest spikes, backed by chat when there is one."""
+    lo, hi = _num(lo), _num(hi)
+    min_len, max_len = _num(cfg.get("min_len")), _num(cfg.get("max_len"))
+    if lo is None or hi is None or min_len is None or max_len is None \
+            or lo < 0 or min_len < 1 or max_len < min_len \
+            or hi - lo < min_len or not isinstance(n, int) or isinstance(n, bool) or n < 1:
+        return []          # no room for even one minimum-length clip in this window
     words = heard["words"]
     total = len(spike_db)
     if not total:
         return []
-    sig = np.asarray(spike_db, dtype=np.float32).copy()
+    sig = np.nan_to_num(np.asarray(spike_db, dtype=np.float32).copy(),
+                        nan=0.0, posinf=0.0, neginf=0.0)
+    chat = [c if _num(c) is not None else 0 for c in chat] if chat else []
     if chat and any(chat):
         base = float(np.median([c for c in chat if c > 0]) or 1)
         for i, c in enumerate(chat):
@@ -372,8 +398,9 @@ def signal_picks(heard, spike_db, chat, lo, hi, cfg, video, n, screen=None):
     # words per second: talking + loud beats loud music
     talk = np.zeros(total, np.float32)
     for w in words:
-        if 0 <= int(w["s"]) < total:
-            talk[int(w["s"])] += 1
+        start_s = _num(w.get("s")) if isinstance(w, dict) else None
+        if start_s is not None and 0 <= int(start_s) < total:
+            talk[int(start_s)] += 1
     sig += np.clip(talk, 0, 4) * 0.8
     if screen is not None:
         act = screen["smooth"][:total]
@@ -382,7 +409,9 @@ def signal_picks(heard, spike_db, chat, lo, hi, cfg, video, n, screen=None):
     smooth = np.convolve(np.pad(sig, k // 2, mode="edge"), np.ones(k) / k, mode="valid")[:total]
     smooth[: int(lo)] = 0
     smooth[int(hi):] = 0
-    target = (cfg["min_len"] + cfg["max_len"]) / 2
+    # A window shorter than the usual target still yields a full min-length
+    # clip, fitted inside the window instead of running past its end.
+    target = min((min_len + max_len) / 2, hi - lo)
     picks = []
     order = np.argsort(-smooth)
     for t in order:
@@ -390,8 +419,8 @@ def signal_picks(heard, spike_db, chat, lo, hi, cfg, video, n, screen=None):
             break
         if any(abs(t - p["peak"]) < target for p in picks):
             continue
-        start = max(lo, t - target * 0.62)
-        end = min(hi, start + target)
+        start = min(max(lo, t - target * 0.62), hi - target)
+        end = start + target
         i = len(picks)
         title = STICKERS[i % len(STICKERS)]
         topic = video.get("topic") or "this game"

@@ -1,6 +1,7 @@
 """Command line: find / clip / remake / doctor / prune."""
 
 import argparse
+import math
 import shutil
 import sys
 import time
@@ -11,6 +12,34 @@ from .common import CACHE, DATA, MODELS, Problem, has, need, read_json, say, wri
 
 AGENT_EXIT = 3
 LAST_FIND = DATA / "last_find.json"
+
+
+def _positive_int(text):
+    """argparse type: counts/lengths/days must be at least 1. Zero or negative
+    values used to slip through and silently mean 'no clips', 'all streams' or,
+    for prune, 'delete the whole cache'."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
+
+
+def _dedupe_urls(urls):
+    """Each stream once, first-seen order, blanks dropped."""
+    return list(dict.fromkeys(u.strip() for u in urls if u and u.strip()))
+
+
+def _positive_float(text):
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive number, got {text!r}")
+    return value
 
 
 def _common(p):
@@ -40,7 +69,7 @@ def parser():
 
     f = sub.add_parser("find", help="rank the hottest streams for a topic right now")
     _common(f)
-    f.add_argument("--count", type=int, default=10)
+    f.add_argument("--count", type=_positive_int, default=10)
     _window(f)
     f.add_argument("--search", help="exact YouTube search words (skips the smart query list)")
     f.add_argument("--all", action="store_true", help="include streams you already clipped")
@@ -51,11 +80,11 @@ def parser():
     c.add_argument("urls", nargs="*", help="stream / video links (YouTube, Twitch, Kick, ...)")
     c.add_argument("--find", action="store_true", help="find the hottest streams and clip them")
     c.add_argument("--pick", help="clip numbers from the last `find`, e.g. 1,3")
-    c.add_argument("--count", type=int, help="with --find: how many streams (default 3, or from --total)")
+    c.add_argument("--count", type=_positive_int, help="with --find: how many streams (default 3, or from --total)")
     _window(c)
     c.add_argument("--search", help="with --find: exact YouTube search words")
-    c.add_argument("--clips", type=int, help="clips per stream (default 4)")
-    c.add_argument("--total", type=int, help="total clips wanted; spread over the streams")
+    c.add_argument("--clips", type=_positive_int, help="clips per stream (default 4)")
+    c.add_argument("--total", type=_positive_int, help="total clips wanted; spread over the streams")
     c.add_argument("--length", choices=list(settings.LENGTHS), help="short (20-45 s) or long (60-90 s)")
     c.add_argument("--focus", help='extra direction for the picker, e.g. "police chases and NPC chaos"')
     c.add_argument("--brain", default="auto", choices=list(brains.CHOICES),
@@ -65,25 +94,26 @@ def parser():
     c.add_argument("--section", help='only part of the stream, "1:00:00-2:30:00"')
     c.add_argument("--new-only", action="store_true", help="only what is new since the last run (live)")
     c.add_argument("--cam", help="facecam box as fractions x,y,w,h (e.g. 0.75,0.0,0.25,0.3)")
-    c.add_argument("--min", dest="min_len", type=int, help="shortest clip, seconds")
-    c.add_argument("--max", dest="max_len", type=int, help="longest clip, seconds")
-    c.add_argument("--max-hours", type=float, help="listen to at most this many hours (default 3)")
+    c.add_argument("--min", dest="min_len", type=_positive_int, help="shortest clip, seconds")
+    c.add_argument("--max", dest="max_len", type=_positive_int, help="longest clip, seconds")
+    c.add_argument("--max-hours", type=_positive_float, help="listen to at most this many hours (default 3)")
     c.add_argument("--language", help="speech language code, e.g. en, hi, es (default: detect)")
-    c.add_argument("--parallel", type=int, default=2, help="streams processed at once")
+    c.add_argument("--parallel", type=_positive_int, default=2, help="streams processed at once")
     c.add_argument("--repick", action="store_true", help="pick moments again (keeps downloads)")
     c.add_argument("--keep-audio", action="store_true", help="keep the stream audio afterwards")
 
     r = sub.add_parser("remake", help="re-render finished clips: new hook, title or template")
     _look(r)
     r.add_argument("folder", help="a clip folder (the one with POSTING.md)")
-    r.add_argument("--clip", type=int, action="append", help="only this clip number (repeatable)")
+    r.add_argument("--clip", type=_positive_int, action="append", help="only this clip number (repeatable)")
     r.add_argument("--hook", help="new hook sentence; *stars* mark accent words")
     r.add_argument("--title", help="new sticker title")
     r.add_argument("--headline", help="new news/cinematic headline")
     r.add_argument("--caption", help="new post caption")
 
     pr = sub.add_parser("prune", help="delete cached downloads and transcripts older than N days")
-    pr.add_argument("--days", type=int, default=7)
+    pr.add_argument("--days", type=_positive_int, default=7,
+                    help="delete cache folders older than this many days (at least 1)")
 
     sub.add_parser("styles", help="show the five edit styles (a screenshot to pick from)")
     sub.add_parser("doctor", help="check the install")
@@ -141,6 +171,10 @@ def print_found(found, trend_words):
 
 
 def prune(days):
+    # Guard here too, not only in argparse: days <= 0 puts the cutoff at/after
+    # now, which would delete every cached folder, fresh ones included.
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+        raise Problem(f"prune --days must be at least 1, got {days!r}")
     cutoff = time.time() - days * 86400
     removed = 0
     for d in CACHE.glob("*") if CACHE.exists() else []:
@@ -209,6 +243,10 @@ def main(argv):
             print_found(found, trend_words)
             urls += [s["url"] for s in found]
             opts.trend_words = trend_words
+        # Same stream twice (repeated link, --pick 1,1, or --find overlapping a
+        # link) must count once: the --total quota is keyed by URL, so a
+        # duplicate would shrink every stream's share and process it twice.
+        urls = _dedupe_urls(urls)
         if not urls:
             raise Problem("give one or more links, --pick numbers from `find`, or use --find")
         quota = {}

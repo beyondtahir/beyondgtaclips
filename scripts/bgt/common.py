@@ -155,9 +155,22 @@ def clock(seconds):
 
 
 def parse_clock(text):
+    """'90', '1:30' or '1:00:00' -> seconds. Anything else is a Problem, not a
+    silent 0/NaN: a bad --section must not quietly clip the wrong part."""
+    pieces = str(text).strip().split(":")
+    if not 1 <= len(pieces) <= 3 or any(not p for p in pieces):
+        raise Problem(f"bad time {text!r}: use seconds, M:SS or H:MM:SS, e.g. 1:00:00")
     total = 0.0
-    for piece in text.strip().split(":"):
-        total = total * 60 + float(piece or 0)
+    for i, piece in enumerate(pieces):
+        # Digits only (a fraction is allowed on the last piece): float() alone
+        # would also accept 'nan', 'inf', '-5' and '1e3'.
+        pattern = r"\d+(?:\.\d+)?" if i == len(pieces) - 1 else r"\d+"
+        if not re.fullmatch(pattern, piece):
+            raise Problem(f"bad time {text!r}: use seconds, M:SS or H:MM:SS, e.g. 1:00:00")
+        value = float(piece)
+        if i and value >= 60:
+            raise Problem(f"bad time {text!r}: minutes and seconds must be under 60")
+        total = total * 60 + value
     return total
 
 

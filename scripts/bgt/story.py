@@ -145,10 +145,13 @@ def _parse(raw):
 
 
 def _num(v):
+    if isinstance(v, bool):
+        return None
     try:
-        return float(v)
+        number = float(v)
     except (TypeError, ValueError):
         return None
+    return number if number == number and abs(number) != float("inf") else None
 
 
 def check(job, pick, ctx, cfg, memory, key):
@@ -231,7 +234,12 @@ def apply(answer, job, pick, ctx, cfg, memory, dur):
         v = re.sub(r"\s*[—–]\s*", ", ", str(answer.get(k) or "")).strip()
         if v:
             pick[k] = v
-    alts = [str(h) for h in (answer.get("alt_hooks") or []) if str(h).strip()][:2]
+    raw_alts = answer.get("alt_hooks") or []
+    if isinstance(raw_alts, str):        # one hook as text, not a list of characters
+        raw_alts = [raw_alts]
+    elif not isinstance(raw_alts, (list, tuple)):
+        raw_alts = []
+    alts = [str(h) for h in raw_alts if str(h).strip()][:2]
     if alts:
         pick["alt_hooks"] = alts
     pick["seen"] = str(answer.get("seen") or "")[:200]
