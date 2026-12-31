@@ -28,6 +28,9 @@ def section_bounds(opts, total, work, cfg):
         lo = max(0.0, done - 60)
     elif cfg["max_hours"] and total > cfg["max_hours"] * 3600:
         hi = cfg["max_hours"] * 3600.0
+    if lo < 0 or hi > total or hi <= lo:
+        raise Problem(f"bad section {clock(max(lo, 0))}-{clock(max(hi, 0))} "
+                      f"for a {clock(total)} stream")
     if hi - lo < 60:
         raise Problem(f"nothing new to clip ({clock(lo)}-{clock(hi)} is under a minute)")
     return lo, hi
@@ -163,6 +166,10 @@ def remake(outdir, opts, cfg):
         raise Problem(f"no clips.json in {outdir}")
     video = data["source"]
     which = set(opts.clip or []) or set(range(1, len(data["clips"]) + 1))
+    unknown = sorted(n for n in which if not 1 <= n <= len(data["clips"]))
+    if unknown:
+        raise Problem(f"no clip {', '.join(map(str, unknown))} in {outdir} "
+                      f"(it has {len(data['clips'])} clip(s))")
     for n, clip in enumerate(data["clips"], 1):
         if n not in which:
             continue
